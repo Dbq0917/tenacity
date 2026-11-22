@@ -137,6 +137,30 @@ then you can give up on retries one attempt before you would exceed the delay.
         print("Stopping 1 attempt before 10 seconds")
         raise Exception
 
+Both time-based stop conditions are local to the decorated call. If the
+caller has already supplied a timeout, pass the time left to ``timeout`` (or
+an absolute ``time.monotonic()`` timestamp to ``deadline``) instead of copying
+the timeout into every stop condition:
+
+.. testcode::
+
+    @retry(timeout=10, wait=wait_exponential())
+    def call_api_with_budget():
+        print("Stop retrying once the overall budget is spent")
+        raise Exception
+
+The overall timeout covers every attempt and every wait. When the configured
+wait would use up the remaining budget, it is shortened so the retry attempt
+still gets a chance to run before the deadline. If an attempt itself finishes
+after the deadline, its result is not returned as a success.
+
+For a per-call budget, use ``retry_with``:
+
+.. code-block:: python
+
+    remaining_timeout = 2.5
+    budgeted_call = call_api_with_budget.retry_with(timeout=remaining_timeout)
+
 You can combine several stop conditions by using the `|` operator:
 
 .. testcode::
@@ -423,6 +447,8 @@ Its most useful attributes are:
 * ``seconds_since_start`` — total elapsed seconds from the first attempt to the last outcome (``None`` if no outcome yet)
 * ``idle_for`` — cumulative seconds spent sleeping between attempts
 * ``start_time`` — :func:`time.monotonic` timestamp of the first attempt
+* ``deadline`` — absolute :func:`time.monotonic` deadline when an overall ``timeout`` or ``deadline`` is configured (``None`` otherwise)
+* ``time_remaining`` — seconds left before ``deadline`` (``None`` when unbounded)
 
 For example, to log the total elapsed time after all retries:
 

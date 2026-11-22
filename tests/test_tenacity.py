@@ -785,6 +785,115 @@ class TestWaitConditions(unittest.TestCase):
         self.assertGreaterEqual(retry_state.outcome_timestamp, retry_state.start_time)
 
 
+class TestDeadlineRetry(unittest.TestCase):
+    def test_short_timeout_still_makes_the_last_attempt(self) -> None:
+        slept: list[float] = []
+        attempts: list[int] = []
+
+        def fail() -> None:
+            attempts.append(1)
+            raise ValueError("boom")
+
+        retrying = Retrying(
+            timeout=0.02,
+            wait=tenacity.wait_fixed(10),
+            stop=tenacity.stop_after_attempt(3),
+            sleep=slept.append,
+            reraise=True,
+        )
+
+        with self.assertRaises(ValueError):
+            retrying(fail)
+
+        self.assertEqual(3, len(attempts))
+        self.assertEqual(2, len(slept))
+        # The wait is capped to half of the remaining budget so the retry
+        # attempt still has time to run before the caller's deadline.
+        self.assertTrue(all(0 < wait <= 0.0101 for wait in slept))
+
+    def test_success_after_deadline_is_not_returned(self) -> None:
+        def too_slow() -> str:
+            time.sleep(0.01)
+            return "late"
+
+        retrying = Retrying(
+            timeout=0.001,
+            sleep=lambda _seconds: None,
+            reraise=True,
+        )
+
+        with self.assertRaises(RetryError):
+            retrying(too_slow)
+
+    def test_overrun_sleep_does_not_start_another_attempt(self) -> None:
+        now = 1000.0
+        attempts: list[int] = []
+
+        def monotonic() -> float:
+            return now
+
+        def sleep(_seconds: float) -> None:
+            nonlocal now
+            now = 1000.2
+
+        def fail() -> None:
+            attempts.append(1)
+            raise ValueError("boom")
+
+        retrying = Retrying(
+            timeout=0.1,
+            wait=tenacity.wait_fixed(10),
+            sleep=sleep,
+            reraise=True,
+        )
+
+        with (
+            mock.patch("tenacity.time.monotonic", monotonic),
+            self.assertRaises(ValueError),
+        ):
+            retrying(fail)
+
+        self.assertEqual(1, len(attempts))
+
+    def test_stop_after_delay_also_limits_the_wait(self) -> None:
+        slept: list[float] = []
+
+        def fail() -> None:
+            raise ValueError("boom")
+
+        retrying = Retrying(
+            stop=tenacity.stop_after_delay(0.02) | tenacity.stop_after_attempt(3),
+            wait=tenacity.wait_fixed(10),
+            sleep=slept.append,
+            reraise=True,
+        )
+
+        with self.assertRaises(ValueError):
+            retrying(fail)
+
+        self.assertEqual(2, len(slept))
+        self.assertTrue(all(0 < wait <= 0.0101 for wait in slept))
+
+    def test_retry_with_can_use_the_callers_remaining_time(self) -> None:
+        slept: list[float] = []
+
+        @retry(
+            timeout=10,
+            wait=tenacity.wait_fixed(10),
+            stop=tenacity.stop_after_attempt(3),
+            sleep=slept.append,
+            reraise=True,
+        )
+        def fail() -> None:
+            raise ValueError("boom")
+
+        with self.assertRaises(ValueError):
+            fail.retry_with(timeout=0.02)()
+
+        self.assertEqual(2, len(slept))
+        self.assertTrue(all(0 < wait <= 0.0101 for wait in slept))
+
+
 class TestRetryConditions(unittest.TestCase):
     def test_retry_if_result(self) -> None:
         retry = tenacity.retry_if_result(lambda x: x == 1)

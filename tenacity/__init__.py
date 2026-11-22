@@ -196,6 +196,21 @@ def _is_no_wait(wait: object) -> bool:
     return wait is None or wait == 0
 
 
+def _stop_after_delay_deadline(stop: "StopBaseT", start_time: float) -> float | None:
+    """Return the absolute deadline implied by a time-based stop strategy."""
+    if isinstance(stop, stop_after_delay):
+        return start_time + stop.max_delay
+    if isinstance(stop, (stop_any, stop_all)):
+        deadlines = [
+            deadline
+            for child in stop.stops
+            if (deadline := _stop_after_delay_deadline(child, start_time)) is not None
+        ]
+        if deadlines:
+            return min(deadlines)
+    return None
+
+
 class RetryError(Exception):
     """Encapsulates the last attempt instance right before giving up."""
 
@@ -270,6 +285,8 @@ class BaseRetrying(ABC):
         retry_error_callback: t.Callable[["RetryCallState"], t.Any] | None = None,
         name: str | None = None,
         enabled: bool = True,
+        timeout: _utils.time_unit_type | None = None,
+        deadline: _utils.time_unit_type | None = None,
     ) -> None:
         self.sleep = sleep
         self.stop = stop
@@ -284,6 +301,8 @@ class BaseRetrying(ABC):
         self.retry_error_callback = retry_error_callback
         self._name = name
         self.enabled = enabled
+        self.timeout = None if timeout is None else _utils.to_seconds(timeout)
+        self.deadline = None if deadline is None else _utils.to_seconds(deadline)
 
     def copy(
         self,
@@ -301,6 +320,8 @@ class BaseRetrying(ABC):
         | None = _unset,
         name: str | object | None = _unset,
         enabled: bool | object = _unset,
+        timeout: _utils.time_unit_type | object | None = _unset,
+        deadline: _utils.time_unit_type | object | None = _unset,
     ) -> "Self":
         """Copy this object with some parameters changed if needed."""
         return self.__class__(
@@ -318,6 +339,8 @@ class BaseRetrying(ABC):
             ),
             name=_first_set(name, self._name),
             enabled=_first_set(enabled, self.enabled),
+            timeout=_first_set(timeout, self.timeout),
+            deadline=_first_set(deadline, self.deadline),
         )
 
     # No @override: object.__getstate__ only exists from Python 3.11 on.
@@ -343,7 +366,9 @@ class BaseRetrying(ABC):
             f"retry={self.retry}, "
             f"before={self.before}, "
             f"after={self.after}, "
-            f"name={self._name!r})>"
+            f"name={self._name!r}, "
+            f"timeout={self.timeout}, "
+            f"deadline={self.deadline})>"
         )
 
     @property
@@ -428,10 +453,36 @@ class BaseRetrying(ABC):
 
     def _run_wait(self, retry_state: "RetryCallState") -> None:
         retry_state.upcoming_sleep = self.wait(retry_state)
+        self._avoid_sleeping_past_deadline(retry_state)
 
     def _run_stop(self, retry_state: "RetryCallState") -> None:
         self.statistics["delay_since_first_attempt"] = retry_state.seconds_since_start
-        self.iter_state.stop_run_result = self.stop(retry_state)
+        self.iter_state.stop_run_result = self.stop(
+            retry_state
+        ) or self._deadline_exceeded(retry_state)
+
+    def _deadline_exceeded(self, retry_state: "RetryCallState") -> bool:
+        deadline = retry_state.deadline
+        if deadline is None or retry_state.outcome_timestamp is None:
+            return False
+        return retry_state.outcome_timestamp >= deadline
+
+    def _avoid_sleeping_past_deadline(self, retry_state: "RetryCallState") -> None:
+        """Keep enough of the caller's budget for the retry attempt.
+
+        A wait is limited to half of the time left before the deadline. Using
+        all of it would only guarantee that the retry finishes after the
+        caller has already given up; keeping the other half lets that attempt
+        still run inside the caller's budget.
+        """
+        deadline = retry_state.deadline
+        if deadline is None:
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            retry_state.upcoming_sleep = 0.0
+        else:
+            retry_state.upcoming_sleep = min(retry_state.upcoming_sleep, remaining / 2)
 
     def iter(self, retry_state: "RetryCallState") -> DoAttempt | DoSleep | t.Any:
         self._begin_iter(retry_state)
@@ -445,6 +496,24 @@ class BaseRetrying(ABC):
 
         fut = retry_state.outcome
         if fut is None:
+            if (
+                retry_state.attempt_number > 1
+                and retry_state.deadline is not None
+                and time.monotonic() >= retry_state.deadline
+                and retry_state.last_outcome is not None
+            ):
+                # The wait overran the deadline (for example because the
+                # system scheduler slept longer than requested). Restore the
+                # previous outcome so the retry failure can still be reported
+                # normally, but do not start an attempt after the deadline.
+                retry_state.outcome = retry_state.last_outcome
+                retry_state.outcome_timestamp = retry_state.last_outcome_timestamp
+                self.statistics["delay_since_first_attempt"] = (
+                    retry_state.seconds_since_start
+                )
+                self.iter_state.stop_run_result = True
+                self._add_action_func(self._post_stop_check_actions)
+                return
             if self.before is not None:
                 self._add_action_func(self.before)
             self._add_action_func(lambda rs: DoAttempt())
@@ -459,6 +528,16 @@ class BaseRetrying(ABC):
 
     def _post_retry_check_actions(self, retry_state: "RetryCallState") -> None:
         if not (self.iter_state.is_explicit_retry or self.iter_state.retry_run_result):
+            if (
+                retry_state.outcome is not None
+                and not retry_state.outcome.failed
+                and self._deadline_exceeded(retry_state)
+            ):
+                # Never hand a result produced after the caller's deadline
+                # back as a successful call.
+                self.iter_state.stop_run_result = True
+                self._add_action_func(self._post_stop_check_actions)
+                return
             self._add_action_func(lambda rs: rs.outcome.result())
             return
 
@@ -620,6 +699,33 @@ class RetryCallState:
         self.next_action: RetryAction | None = None
         #: Next sleep time as decided by the retry manager.
         self.upcoming_sleep: float = 0.0
+        #: Outcome retained while sleeping, so an overrun can still be reported.
+        self.last_outcome: Future | None = None
+        #: Timestamp of :attr:`last_outcome`.
+        self.last_outcome_timestamp: float | None = None
+        #: Overall time budget for this retry call, if configured.
+        self.timeout = getattr(retry_object, "timeout", None)
+        #: Absolute ``time.monotonic()`` deadline for this retry call, if any.
+        deadlines: list[float] = []
+        if self.timeout is not None:
+            deadlines.append(self.start_time + self.timeout)
+        configured_deadline = getattr(retry_object, "deadline", None)
+        if configured_deadline is not None:
+            # ``deadline`` is normally an absolute ``time.monotonic()``
+            # timestamp. Small values are treated as a relative duration so a
+            # caller can pass the time it has left without doing the clock
+            # arithmetic itself.
+            deadlines.append(
+                configured_deadline
+                if configured_deadline > self.start_time
+                else self.start_time + configured_deadline
+            )
+        stop = getattr(retry_object, "stop", None)
+        if stop is not None:
+            stop_deadline = _stop_after_delay_deadline(stop, self.start_time)
+            if stop_deadline is not None:
+                deadlines.append(stop_deadline)
+        self.deadline: float | None = min(deadlines) if deadlines else None
 
     def get_fn_name(self) -> str:
         """Get the name of the function being retried.
@@ -638,7 +744,21 @@ class RetryCallState:
             return None
         return self.outcome_timestamp - self.start_time
 
+    @property
+    def time_remaining(self) -> float | None:
+        """Seconds left before the overall deadline, or ``None`` if unbounded."""
+        if self.deadline is None:
+            return None
+        return max(0.0, self.deadline - time.monotonic())
+
+    @property
+    def remaining_time(self) -> float | None:
+        """Alias for :attr:`time_remaining`."""
+        return self.time_remaining
+
     def prepare_for_next_attempt(self) -> None:
+        self.last_outcome = self.outcome
+        self.last_outcome_timestamp = self.outcome_timestamp
         self.outcome = None
         self.outcome_timestamp = None
         self.attempt_number += 1
@@ -749,6 +869,8 @@ def retry(
     retry_error_callback: t.Callable[["RetryCallState"], t.Any | t.Awaitable[t.Any]]
     | None = ...,
     enabled: bool = ...,
+    timeout: _utils.time_unit_type | None = ...,
+    deadline: _utils.time_unit_type | None = ...,
 ) -> _AsyncRetryDecorator: ...
 
 
@@ -767,6 +889,8 @@ def retry(
     retry_error_callback: t.Callable[["RetryCallState"], t.Any | t.Awaitable[t.Any]]
     | None = None,
     enabled: bool = True,
+    timeout: _utils.time_unit_type | None = None,
+    deadline: _utils.time_unit_type | None = None,
 ) -> t.Callable[[t.Callable[P, R]], _RetryDecorated[P, R]]: ...
 
 
@@ -778,7 +902,7 @@ def retry(*dargs: t.Any, **dkw: t.Any) -> t.Any:
     """
     # support both @retry and @retry() as valid syntax
     if len(dargs) == 1 and callable(dargs[0]):
-        return retry()(dargs[0])
+        return retry(**dkw)(dargs[0])
 
     def wrap(f: t.Callable[P, R]) -> _RetryDecorated[P, R]:
         if isinstance(f, retry_base):

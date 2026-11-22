@@ -1,0 +1,13 @@
+---
+features:
+  - |
+    ``@retry`` and ``Retrying`` now accept an overall ``timeout`` and an
+    absolute ``deadline``. Waits are capped to the caller's remaining budget
+    so a retry attempt can still run instead of sleeping until after the
+    caller has given up. ``retry_with(timeout=...)`` supports a per-call
+    budget.
+fixes:
+  - |
+    Time-based stop strategies now also limit the following wait, and a
+    result produced after the deadline is no longer returned as a stale
+    success.

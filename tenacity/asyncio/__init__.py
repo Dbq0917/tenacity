@@ -93,6 +93,8 @@ class AsyncRetrying(BaseRetrying):
         | None = None,
         name: str | None = None,
         enabled: bool = True,
+        timeout: _utils.time_unit_type | None = None,
+        deadline: _utils.time_unit_type | None = None,
     ) -> None:
         super().__init__(
             sleep=sleep,  # type: ignore[arg-type]
@@ -107,6 +109,8 @@ class AsyncRetrying(BaseRetrying):
             retry_error_callback=retry_error_callback,
             name=name,
             enabled=enabled,
+            timeout=timeout,
+            deadline=deadline,
         )
 
     @override
@@ -155,13 +159,14 @@ class AsyncRetrying(BaseRetrying):
         retry_state.upcoming_sleep = await _utils.wrap_to_async_func(self.wait)(
             retry_state
         )
+        self._avoid_sleeping_past_deadline(retry_state)
 
     @override
     async def _run_stop(self, retry_state: "RetryCallState") -> None:  # type: ignore[override]
         self.statistics["delay_since_first_attempt"] = retry_state.seconds_since_start
         self.iter_state.stop_run_result = await _utils.wrap_to_async_func(self.stop)(
             retry_state
-        )
+        ) or self._deadline_exceeded(retry_state)
 
     @override
     async def iter(self, retry_state: "RetryCallState") -> DoAttempt | DoSleep | t.Any:

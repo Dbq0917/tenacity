@@ -97,6 +97,33 @@ class TestAsyncio(unittest.TestCase):
             assert thing.counter == thing.count
 
     @asynctest
+    async def test_short_timeout_still_makes_the_last_attempt(self) -> None:
+        slept: list[float] = []
+        attempts: list[int] = []
+
+        async def sleep(seconds: float) -> None:
+            slept.append(seconds)
+
+        async def fail() -> None:
+            attempts.append(1)
+            raise ValueError("boom")
+
+        retrying = AsyncRetrying(
+            timeout=0.02,
+            wait=wait_fixed(10),
+            stop=stop_after_attempt(3),
+            sleep=sleep,
+            reraise=True,
+        )
+
+        with pytest.raises(ValueError):
+            await retrying(fail)
+
+        assert len(attempts) == 3
+        assert len(slept) == 2
+        assert all(0 < wait <= 0.0101 for wait in slept)
+
+    @asynctest
     async def test_iscoroutinefunction(self) -> None:
         assert inspect.iscoroutinefunction(_retryable_coroutine)
 
