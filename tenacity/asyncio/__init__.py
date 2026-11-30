@@ -93,6 +93,8 @@ class AsyncRetrying(BaseRetrying):
         | None = None,
         name: str | None = None,
         enabled: bool = True,
+        retry_budget: tenacity.RetryBudget | float | None = None,
+        budget: tenacity.RetryBudget | float | None = None,
     ) -> None:
         super().__init__(
             sleep=sleep,  # type: ignore[arg-type]
@@ -107,6 +109,8 @@ class AsyncRetrying(BaseRetrying):
             retry_error_callback=retry_error_callback,
             name=name,
             enabled=enabled,
+            retry_budget=retry_budget,
+            budget=budget,
         )
 
     @override
@@ -122,23 +126,28 @@ class AsyncRetrying(BaseRetrying):
         self.begin()
 
         retry_state = RetryCallState(retry_object=self, fn=fn, args=args, kwargs=kwargs)
-        while True:
-            do = await self.iter(retry_state=retry_state)
-            if isinstance(do, DoAttempt):
-                try:
-                    if is_async:
-                        result = await fn(*args, **kwargs)
+        try:
+            while True:
+                do = await self.iter(retry_state=retry_state)
+                if isinstance(do, DoAttempt):
+                    self._commit_retry_budget_permit(retry_state)
+                    try:
+                        if is_async:
+                            result = await fn(*args, **kwargs)
+                        else:
+                            result = fn(*args, **kwargs)
+                    except BaseException:
+                        retry_state.set_exception(sys.exc_info())  # type: ignore[arg-type]
                     else:
-                        result = fn(*args, **kwargs)
-                except BaseException:
-                    retry_state.set_exception(sys.exc_info())  # type: ignore[arg-type]
+                        retry_state.set_result(result)
+                        self._record_retry_budget_success()
+                elif isinstance(do, DoSleep):
+                    retry_state.prepare_for_next_attempt()
+                    await self.sleep(do)  # type: ignore[misc]
                 else:
-                    retry_state.set_result(result)
-            elif isinstance(do, DoSleep):
-                retry_state.prepare_for_next_attempt()
-                await self.sleep(do)  # type: ignore[misc]
-            else:
-                return do  # type: ignore[no-any-return]
+                    return do  # type: ignore[no-any-return]
+        finally:
+            self._release_retry_budget_permit(retry_state)
 
     @override
     def _add_action_func(self, fn: t.Callable[..., t.Any]) -> None:
@@ -195,17 +204,26 @@ class AsyncRetrying(BaseRetrying):
             self._disabled_iter_done = True
             return AttemptManager(retry_state=self._retry_state)
 
-        while True:
-            do = await self.iter(retry_state=self._retry_state)
-            if do is None:
-                raise StopAsyncIteration
-            if isinstance(do, DoAttempt):
-                return AttemptManager(retry_state=self._retry_state)
-            if isinstance(do, DoSleep):
-                self._retry_state.prepare_for_next_attempt()
-                await self.sleep(do)  # type: ignore[misc]
-            else:
-                raise StopAsyncIteration
+        returned_manager = False
+        try:
+            while True:
+                do = await self.iter(retry_state=self._retry_state)
+                if do is None:
+                    raise StopAsyncIteration
+                if isinstance(do, DoAttempt):
+                    returned_manager = True
+                    return AttemptManager(retry_state=self._retry_state)
+                if isinstance(do, DoSleep):
+                    self._retry_state.prepare_for_next_attempt()
+                    await self.sleep(do)  # type: ignore[misc]
+                else:
+                    raise StopAsyncIteration
+        finally:
+            # A permit is normally consumed by AttemptManager.__aenter__.
+            # Release here only when control leaves before a manager is
+            # returned (for example if before_sleep or sleep raises).
+            if not returned_manager:
+                self._release_retry_budget_permit(self._retry_state)
 
     @override
     def wraps(self, fn: t.Callable[P, R]) -> _RetryDecorated[P, R]:

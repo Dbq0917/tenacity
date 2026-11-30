@@ -1,0 +1,9 @@
+---
+features:
+  - |
+    Add ``RetryBudget``, a process-wide token bucket for limiting aggregate
+    retries across calls. Successful calls earn retry tokens according to the
+    configured ratio, and a retry which cannot reserve a token immediately
+    raises the last exception without waiting or wrapping it in
+    ``RetryError``. The budget is safe to share between sync, asyncio, and
+    Tornado retry paths.

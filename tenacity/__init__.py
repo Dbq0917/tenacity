@@ -24,6 +24,7 @@ import typing as t
 import warnings
 from abc import ABC, abstractmethod
 from concurrent import futures
+from fractions import Fraction
 
 from . import _utils
 from ._utils import override
@@ -196,6 +197,294 @@ def _is_no_wait(wait: object) -> bool:
     return wait is None or wait == 0
 
 
+def _as_fraction(value: float | Fraction, name: str) -> Fraction:
+    try:
+        # String conversion avoids surprises like ``0.1 * 100`` ending up just
+        # below ten when retry credits are accumulated.
+        result = Fraction(str(value))
+    except (ValueError, ZeroDivisionError) as exc:
+        raise ValueError(f"{name} must be a finite number") from exc
+    if result < 0:
+        raise ValueError(f"{name} must be non-negative")
+    return result
+
+
+class RetryPermit:
+    """A reservation of one retry from a :class:`RetryBudget`.
+
+    A granted permit can be used with :meth:`consume` or released with
+    :meth:`release`. When used as a context manager, an unused permit is
+    released automatically, including when the block exits with an exception.
+    This makes it safe to reserve a retry before callbacks or sleeps which can
+    themselves fail.
+    """
+
+    __slots__ = ("_budget", "_consumed", "_released", "granted")
+
+    def __init__(self, budget: "RetryBudget", granted: bool) -> None:
+        self._budget = budget
+        self.granted = granted
+        self._consumed = False
+        self._released = False
+
+    def __bool__(self) -> bool:
+        return self.granted
+
+    @property
+    def consumed(self) -> bool:
+        return self._consumed
+
+    @property
+    def released(self) -> bool:
+        return self._released
+
+    def consume(self) -> bool:
+        """Mark the permitted retry as used.
+
+        Returns ``True`` the first time a granted permit is consumed, and
+        ``False`` for denied, already consumed, or already released permits.
+        """
+        if not self.granted or self._consumed or self._released:
+            return False
+        with self._budget._lock:  # noqa: SLF001
+            self._budget._reserved -= 1  # noqa: SLF001
+            self._budget._retries += 1  # noqa: SLF001
+        self._consumed = True
+        return True
+
+    def release(self) -> bool:
+        """Return an unused retry reservation to the budget.
+
+        Releasing is idempotent. It has no effect on a permit which has already
+        been consumed, so a retry that actually ran still counts against the
+        budget.
+        """
+        if not self.granted or self._consumed or self._released:
+            return False
+        with self._budget._lock:  # noqa: SLF001
+            self._budget._return_unused_locked()  # noqa: SLF001
+        self._released = True
+        return True
+
+    def __enter__(self) -> "Self":
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: "types.TracebackType | None",
+    ) -> None:
+        if not self._consumed:
+            self.release()
+
+
+class RetryBudget:
+    """Process-wide token bucket limiting how many calls may be retried.
+
+    Each normally completed call deposits ``ratio`` tokens. Each retry
+    withdraws one token, so a ratio of ``0.1`` allows roughly one retry for
+    every ten successful calls. Reservations are thread-safe and can be shared
+    by any number of decorated functions, ``Retrying`` objects, and event
+    loops in the same process.
+
+    When no token is available, the caller must not retry; Tenacity returns to
+    its normal failure path and raises the last outcome immediately.
+    """
+
+    def __init__(
+        self,
+        ratio: float | None = None,
+        *,
+        retry_ratio: float | None = None,
+        max_tokens: float | None = None,
+        capacity: float | None = None,
+        max_retries: float | None = None,
+        initial_tokens: float | None = None,
+        min_retries: float | None = None,
+    ) -> None:
+        if ratio is None:
+            ratio = retry_ratio if retry_ratio is not None else 0.1
+        elif retry_ratio is not None and float(ratio) != float(retry_ratio):
+            raise TypeError("ratio and retry_ratio must agree")
+
+        limits = [
+            value for value in (max_tokens, capacity, max_retries) if value is not None
+        ]
+        if limits and any(float(value) != float(limits[0]) for value in limits[1:]):
+            raise TypeError("max_tokens, capacity, and max_retries must agree")
+        max_tokens = limits[0] if limits else None
+
+        initial = [
+            value for value in (initial_tokens, min_retries) if value is not None
+        ]
+        if initial and any(float(value) != float(initial[0]) for value in initial[1:]):
+            raise TypeError("initial_tokens and min_retries must agree")
+        initial_tokens = initial[0] if initial else 0.0
+
+        self._ratio = _as_fraction(ratio, "ratio")
+        self._max_tokens = (
+            None if max_tokens is None else _as_fraction(max_tokens, "max_tokens")
+        )
+        self._tokens = _as_fraction(initial_tokens, "initial_tokens")
+        if self._max_tokens is not None:
+            self._tokens = min(self._tokens, self._max_tokens)
+
+        self._lock = threading.Lock()
+        self._successes = 0
+        self._retries = 0
+        self._reserved = 0
+        self._denied = 0
+        self._refunded = 0
+
+    @property
+    def ratio(self) -> float:
+        return float(self._ratio)
+
+    @property
+    def max_tokens(self) -> float | None:
+        return None if self._max_tokens is None else float(self._max_tokens)
+
+    @property
+    def max_retries(self) -> float | None:
+        return self.max_tokens
+
+    @property
+    def tokens(self) -> float:
+        """Currently available retry tokens."""
+        with self._lock:
+            return float(self._tokens)
+
+    @property
+    def available(self) -> int:
+        """Number of complete retries which can be reserved right now."""
+        with self._lock:
+            return int(self._tokens)
+
+    @property
+    def available_retries(self) -> int:
+        return self.available
+
+    @property
+    def available_tokens(self) -> float:
+        return self.tokens
+
+    @property
+    def successes(self) -> int:
+        with self._lock:
+            return self._successes
+
+    @property
+    def retries(self) -> int:
+        """Number of retry permits which were actually consumed."""
+        with self._lock:
+            return self._retries
+
+    @property
+    def reserved(self) -> int:
+        """Granted permits which have not yet been consumed or released."""
+        with self._lock:
+            return self._reserved
+
+    @property
+    def denied(self) -> int:
+        with self._lock:
+            return self._denied
+
+    @property
+    def refunded(self) -> int:
+        with self._lock:
+            return self._refunded
+
+    @property
+    def statistics(self) -> dict[str, t.Any]:
+        """Process-wide budget counters, including live token availability."""
+        with self._lock:
+            return {
+                "ratio": float(self._ratio),
+                "tokens": float(self._tokens),
+                "successes": self._successes,
+                "retries": self._retries,
+                "reserved": self._reserved,
+                "denied": self._denied,
+                "refunded": self._refunded,
+            }
+
+    @property
+    def stats(self) -> dict[str, t.Any]:
+        return self.statistics
+
+    def record_success(self) -> None:
+        """Deposit the configured ratio after a call completed normally."""
+        with self._lock:
+            self._successes += 1
+            self._tokens += self._ratio
+            if self._max_tokens is not None:
+                self._tokens = min(self._tokens, self._max_tokens)
+
+    def on_success(self) -> None:
+        self.record_success()
+
+    def deposit(self) -> None:
+        self.record_success()
+
+    def acquire(self) -> RetryPermit:
+        """Reserve one retry token.
+
+        The returned permit is falsey when the budget is exhausted. A granted
+        permit must either be consumed (the retry was made) or released (the
+        retry was abandoned) so the reservation does not leak.
+        """
+        with self._lock:
+            if self._tokens < 1:
+                self._denied += 1
+                return RetryPermit(self, False)
+            self._tokens -= 1
+            self._reserved += 1
+        return RetryPermit(self, True)
+
+    def acquire_retry(self) -> RetryPermit:
+        return self.acquire()
+
+    def try_acquire(self) -> bool:
+        """Consume one retry token atomically, returning whether it was available."""
+        permit = self.acquire()
+        return permit.consume() if permit else False
+
+    def consume(self) -> bool:
+        return self.try_acquire()
+
+    def permit(self) -> RetryPermit:
+        return self.acquire()
+
+    def release(self, permit: RetryPermit | None = None) -> bool:
+        """Release an unused reservation, if one is supplied."""
+        return False if permit is None else permit.release()
+
+    def _return_unused_locked(self) -> None:
+        self._reserved -= 1
+        self._tokens += 1
+        if self._max_tokens is not None:
+            self._tokens = min(self._tokens, self._max_tokens)
+        self._refunded += 1
+
+    def __getstate__(self) -> dict[str, t.Any]:
+        state = self.__dict__.copy()
+        state.pop("_lock", None)
+        return state
+
+    def __setstate__(self, state: dict[str, t.Any]) -> None:
+        self.__dict__.update(state)
+        self._lock = threading.Lock()
+
+    @override
+    def __repr__(self) -> str:
+        return (
+            f"<{self.__class__.__name__} ratio={self.ratio} "
+            f"tokens={self.tokens} retries={self.retries}>"
+        )
+
+
 class RetryError(Exception):
     """Encapsulates the last attempt instance right before giving up."""
 
@@ -228,7 +517,9 @@ class AttemptManager:
         self.retry_state = retry_state
 
     def __enter__(self) -> None:
-        pass
+        self.retry_state.retry_object._commit_retry_budget_permit(  # noqa: SLF001
+            self.retry_state
+        )
 
     def __exit__(
         self,
@@ -241,10 +532,13 @@ class AttemptManager:
             return True  # Swallow exception.
         # We don't have the result, actually.
         self.retry_state.set_result(None)
+        self.retry_state.retry_object._record_retry_budget_success()  # noqa: SLF001
         return None
 
     async def __aenter__(self) -> None:
-        pass
+        self.retry_state.retry_object._commit_retry_budget_permit(  # noqa: SLF001
+            self.retry_state
+        )
 
     async def __aexit__(
         self,
@@ -270,7 +564,18 @@ class BaseRetrying(ABC):
         retry_error_callback: t.Callable[["RetryCallState"], t.Any] | None = None,
         name: str | None = None,
         enabled: bool = True,
+        retry_budget: RetryBudget | float | None = None,
+        budget: RetryBudget | float | None = None,
     ) -> None:
+        if (
+            retry_budget is not None
+            and budget is not None
+            and retry_budget is not budget
+        ):
+            raise TypeError("retry_budget and budget must be the same object")
+        selected_budget = retry_budget if retry_budget is not None else budget
+        if isinstance(selected_budget, (int, float)):
+            selected_budget = RetryBudget(ratio=float(selected_budget))
         self.sleep = sleep
         self.stop = stop
         self.wait = wait_none() if _is_no_wait(wait) else wait
@@ -284,6 +589,16 @@ class BaseRetrying(ABC):
         self.retry_error_callback = retry_error_callback
         self._name = name
         self.enabled = enabled
+        self.retry_budget = selected_budget
+
+    @property
+    def budget(self) -> RetryBudget | None:
+        """Alias for :attr:`retry_budget`."""
+        return self.retry_budget
+
+    @budget.setter
+    def budget(self, value: RetryBudget | None) -> None:
+        self.retry_budget = value
 
     def copy(
         self,
@@ -301,8 +616,22 @@ class BaseRetrying(ABC):
         | None = _unset,
         name: str | object | None = _unset,
         enabled: bool | object = _unset,
+        retry_budget: RetryBudget | float | object | None = _unset,
+        budget: RetryBudget | float | object | None = _unset,
     ) -> "Self":
         """Copy this object with some parameters changed if needed."""
+        if retry_budget is not _unset and budget is not _unset:
+            if retry_budget is not budget:
+                raise TypeError("retry_budget and budget must agree")
+            selected_budget = retry_budget
+        else:
+            selected_budget = (
+                retry_budget
+                if retry_budget is not _unset
+                else budget
+                if budget is not _unset
+                else self.retry_budget
+            )
         return self.__class__(
             sleep=_first_set(sleep, self.sleep),
             stop=_first_set(stop, self.stop),
@@ -318,6 +647,7 @@ class BaseRetrying(ABC):
             ),
             name=_first_set(name, self._name),
             enabled=_first_set(enabled, self.enabled),
+            retry_budget=t.cast("RetryBudget | float | None", selected_budget),
         )
 
     # No @override: object.__getstate__ only exists from Python 3.11 on.
@@ -420,6 +750,34 @@ class BaseRetrying(ABC):
         self.statistics["idle_for"] = 0
         self.statistics["delay_since_first_attempt"] = 0
 
+    def _record_retry_budget_success(self) -> None:
+        if self.retry_budget is not None:
+            self.retry_budget.record_success()
+
+    def _acquire_retry_budget_permit(self, retry_state: "RetryCallState") -> bool:
+        if self.retry_budget is None:
+            return True
+        permit = self.retry_budget.acquire()
+        if not permit:
+            self.statistics["retry_budget_denied"] = (
+                self.statistics.get("retry_budget_denied", 0) + 1
+            )
+            return False
+        retry_state.retry_budget_permit = permit
+        return True
+
+    def _commit_retry_budget_permit(self, retry_state: "RetryCallState") -> None:
+        permit = retry_state.retry_budget_permit
+        if permit is not None:
+            permit.consume()
+            retry_state.retry_budget_permit = None
+
+    def _release_retry_budget_permit(self, retry_state: "RetryCallState") -> None:
+        permit = retry_state.retry_budget_permit
+        if permit is not None:
+            permit.release()
+            retry_state.retry_budget_permit = None
+
     def _add_action_func(self, fn: t.Callable[..., t.Any]) -> None:
         self.iter_state.actions.append(fn)
 
@@ -458,7 +816,20 @@ class BaseRetrying(ABC):
         self._add_action_func(self._post_retry_check_actions)
 
     def _post_retry_check_actions(self, retry_state: "RetryCallState") -> None:
-        if not (self.iter_state.is_explicit_retry or self.iter_state.retry_run_result):
+        retry_requested = (
+            self.iter_state.is_explicit_retry or self.iter_state.retry_run_result
+        )
+        if retry_requested and not self._acquire_retry_budget_permit(retry_state):
+            # A denied permit turns the retry decision into a normal "do not
+            # retry" outcome. This uses the existing outcome.result() path so
+            # the last exception is raised as-is, without waiting and without
+            # wrapping it in RetryError.
+            self.iter_state.is_explicit_retry = False
+            self.iter_state.retry_run_result = False
+            self._add_action_func(lambda rs: rs.outcome.result())
+            return
+
+        if not retry_requested:
             self._add_action_func(lambda rs: rs.outcome.result())
             return
 
@@ -510,15 +881,18 @@ class BaseRetrying(ABC):
         self.begin()
 
         retry_state = RetryCallState(self, fn=None, args=(), kwargs={})
-        while True:
-            do = self.iter(retry_state=retry_state)
-            if isinstance(do, DoAttempt):
-                yield AttemptManager(retry_state=retry_state)
-            elif isinstance(do, DoSleep):
-                retry_state.prepare_for_next_attempt()
-                self.sleep(do)
-            else:
-                break
+        try:
+            while True:
+                do = self.iter(retry_state=retry_state)
+                if isinstance(do, DoAttempt):
+                    yield AttemptManager(retry_state=retry_state)
+                elif isinstance(do, DoSleep):
+                    retry_state.prepare_for_next_attempt()
+                    self.sleep(do)
+                else:
+                    break
+        finally:
+            self._release_retry_budget_permit(retry_state)
 
     @abstractmethod
     def __call__(
@@ -546,20 +920,25 @@ class Retrying(BaseRetrying):
         self.begin()
 
         retry_state = RetryCallState(retry_object=self, fn=fn, args=args, kwargs=kwargs)
-        while True:
-            do = self.iter(retry_state=retry_state)
-            if isinstance(do, DoAttempt):
-                try:
-                    result = fn(*args, **kwargs)
-                except BaseException:
-                    retry_state.set_exception(sys.exc_info())  # type: ignore[arg-type]
+        try:
+            while True:
+                do = self.iter(retry_state=retry_state)
+                if isinstance(do, DoAttempt):
+                    self._commit_retry_budget_permit(retry_state)
+                    try:
+                        result = fn(*args, **kwargs)
+                    except BaseException:
+                        retry_state.set_exception(sys.exc_info())  # type: ignore[arg-type]
+                    else:
+                        retry_state.set_result(result)
+                        self._record_retry_budget_success()
+                elif isinstance(do, DoSleep):
+                    retry_state.prepare_for_next_attempt()
+                    self.sleep(do)
                 else:
-                    retry_state.set_result(result)
-            elif isinstance(do, DoSleep):
-                retry_state.prepare_for_next_attempt()
-                self.sleep(do)
-            else:
-                return do  # type: ignore[no-any-return]
+                    return do  # type: ignore[no-any-return]
+        finally:
+            self._release_retry_budget_permit(retry_state)
 
 
 class Future(futures.Future[t.Any]):
@@ -620,6 +999,9 @@ class RetryCallState:
         self.next_action: RetryAction | None = None
         #: Next sleep time as decided by the retry manager.
         self.upcoming_sleep: float = 0.0
+        #: A retry-budget reservation held between scheduling a retry and
+        #: actually starting the next attempt. Released on early exit.
+        self.retry_budget_permit: RetryPermit | None = None
 
     def get_fn_name(self) -> str:
         """Get the name of the function being retried.
@@ -749,6 +1131,8 @@ def retry(
     retry_error_callback: t.Callable[["RetryCallState"], t.Any | t.Awaitable[t.Any]]
     | None = ...,
     enabled: bool = ...,
+    retry_budget: RetryBudget | float | None = ...,
+    budget: RetryBudget | float | None = ...,
 ) -> _AsyncRetryDecorator: ...
 
 
@@ -767,6 +1151,8 @@ def retry(
     retry_error_callback: t.Callable[["RetryCallState"], t.Any | t.Awaitable[t.Any]]
     | None = None,
     enabled: bool = True,
+    retry_budget: RetryBudget | float | None = None,
+    budget: RetryBudget | float | None = None,
 ) -> t.Callable[[t.Callable[P, R]], _RetryDecorated[P, R]]: ...
 
 
@@ -823,8 +1209,10 @@ __all__ = [
     "DoSleep",
     "Future",
     "RetryAction",
+    "RetryBudget",
     "RetryCallState",
     "RetryError",
+    "RetryPermit",
     "Retrying",
     "TryAgain",
     "WrappedFn",

@@ -286,6 +286,31 @@ exception:
        if result == 23:
           raise TryAgain
 
+Retry Budget
+~~~~~~~~~~~~
+
+Per-call ``stop`` strategies cannot see retries happening in other requests.
+When a dependency is slow and many requests retry at once, the total load can
+grow far beyond the original traffic. A :class:`~tenacity.RetryBudget` is a
+process-wide token bucket which caps that extra load.
+
+Each successfully completed call deposits ``ratio`` tokens, and each retry
+consumes one. With ``ratio=0.1``, one hundred successful calls earn ten retries.
+When no token is available, Tenacity does not wait or wrap the failure in
+``RetryError``: it raises the last exception as-is.
+
+.. testcode::
+
+    budget = RetryBudget(ratio=0.1)
+
+    @retry(stop=stop_after_attempt(4), retry_budget=budget)
+    def call_risk_control():
+        return risk_control_client.check(order)
+
+Share the same budget object between all clients which call the same
+dependency. It is safe to use from multiple threads and from sync, asyncio, and
+Tornado retry paths.
+
 Error Handling
 ~~~~~~~~~~~~~~
 
