@@ -176,14 +176,27 @@ class AsyncRetrying(BaseRetrying):
         raise TypeError("AsyncRetrying object is not iterable")
 
     def __aiter__(self) -> "AsyncRetrying":
-        if not self.enabled:
-            self._retry_state = RetryCallState(self, fn=None, args=(), kwargs={})
-            self._disabled_iter_done = False
-            return self
+        # Each `async for` invocation needs its own mutable iteration state.
+        # The controller itself may be shared (for example a module-level
+        # AsyncRetrying), so returning `self` lets concurrent tasks overwrite
+        # each other's `_retry_state` and thread-local `iter_state`.
+        iterating = self.copy()
+        # Keep statistics visible through the original controller, as callers
+        # may inspect it after the loop finishes.
+        iterating._local.statistics = self.statistics  # noqa: SLF001
 
-        self.begin()
-        self._retry_state = RetryCallState(self, fn=None, args=(), kwargs={})
-        return self
+        if not self.enabled:
+            iterating._retry_state = RetryCallState(
+                iterating, fn=None, args=(), kwargs={}
+            )
+            iterating._disabled_iter_done = False
+            return iterating
+
+        iterating.begin()
+        iterating._retry_state = RetryCallState(
+            iterating, fn=None, args=(), kwargs={}
+        )
+        return iterating
 
     async def __anext__(self) -> AttemptManager:
         if not self.enabled:

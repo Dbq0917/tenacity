@@ -197,6 +197,31 @@ class TestAsyncio(unittest.TestCase):
         assert len(set(things)) == 1
         assert list(attempt_nos2) == [1, 2, 3]
 
+    @asynctest
+    async def test_attempt_number_is_isolated_for_interleaved_async_iterators(
+        self,
+    ) -> None:
+        retrying = AsyncRetrying(stop=stop_after_attempt(4))
+        attempts: list[tuple[str, int]] = []
+
+        async def worker(name: str) -> None:
+            with pytest.raises(RetryError):
+                async for attempt in retrying:
+                    with attempt:
+                        attempts.append((name, attempt.retry_state.attempt_number))
+                        await asyncio.sleep(0.00001)
+                        raise ValueError("retry")
+
+        await asyncio.gather(worker("A"), worker("B"))
+
+        for name in ("A", "B"):
+            assert [n for worker_name, n in attempts if worker_name == name] == [
+                1,
+                2,
+                3,
+                4,
+            ]
+
 
 class TestAsyncEnabled(unittest.TestCase):
     @asynctest
