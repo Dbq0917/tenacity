@@ -15,9 +15,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import dataclasses
 import functools
 import sys
 import typing as t
+from contextvars import ContextVar
 
 import tenacity
 from tenacity import (
@@ -25,6 +27,7 @@ from tenacity import (
     BaseRetrying,
     DoAttempt,
     DoSleep,
+    IterState,
     RetryCallState,
     RetryError,
     _RetryDecorated,
@@ -52,6 +55,19 @@ WrappedFnReturnT = t.TypeVar("WrappedFnReturnT")
 WrappedFn = t.TypeVar("WrappedFn", bound=t.Callable[..., t.Awaitable[t.Any]])
 P = t.ParamSpec("P")
 R = t.TypeVar("R")
+
+
+@dataclasses.dataclass(slots=True)
+class _IterStateScope:
+    value: tuple["AsyncRetrying", IterState] | None
+
+
+# While an `iter()` call is running, `retrying.iter_state` resolves to that
+# call's own pipeline (see the property override below). The stack supports
+# re-entrant calls on the same controller from inside a callback.
+_iter_state_context: ContextVar[tuple[_IterStateScope, ...]] = ContextVar(
+    "tenacity_async_iter_state", default=()
+)
 
 
 def _portable_async_sleep(seconds: float) -> t.Awaitable[None]:
@@ -141,14 +157,16 @@ class AsyncRetrying(BaseRetrying):
                 return do  # type: ignore[no-any-return]
 
     @override
-    def _add_action_func(self, fn: t.Callable[..., t.Any]) -> None:
-        self.iter_state.actions.append(_utils.wrap_to_async_func(fn))
+    def _add_action_func(
+        self, retry_state: "RetryCallState", fn: t.Callable[..., t.Any]
+    ) -> None:
+        retry_state.iter_state.actions.append(_utils.wrap_to_async_func(fn))
 
     @override
     async def _run_retry(self, retry_state: "RetryCallState") -> None:  # type: ignore[override]
-        self.iter_state.retry_run_result = await _utils.wrap_to_async_func(self.retry)(
-            retry_state
-        )
+        retry_state.iter_state.retry_run_result = await _utils.wrap_to_async_func(
+            self.retry
+        )(retry_state)
 
     @override
     async def _run_wait(self, retry_state: "RetryCallState") -> None:  # type: ignore[override]
@@ -159,53 +177,51 @@ class AsyncRetrying(BaseRetrying):
     @override
     async def _run_stop(self, retry_state: "RetryCallState") -> None:  # type: ignore[override]
         self.statistics["delay_since_first_attempt"] = retry_state.seconds_since_start
-        self.iter_state.stop_run_result = await _utils.wrap_to_async_func(self.stop)(
-            retry_state
-        )
+        retry_state.iter_state.stop_run_result = await _utils.wrap_to_async_func(
+            self.stop
+        )(retry_state)
+
+    @property
+    @override
+    def iter_state(self) -> IterState:
+        # While a call's `iter()` is on the stack, report that call's own
+        # pipeline so callbacks and re-entrant calls observe isolation.
+        for scope in _iter_state_context.get():
+            value = scope.value
+            if value is not None and value[0] is self:
+                return value[1]
+        return super().iter_state
 
     @override
     async def iter(self, retry_state: "RetryCallState") -> DoAttempt | DoSleep | t.Any:
-        self._begin_iter(retry_state)
-        result = None
-        for action in self.iter_state.actions:
-            result = await action(retry_state)
-        return result
+        # Bind this invocation's pipeline for the duration of the action
+        # chain. Callbacks may suspend or re-enter the controller; each call
+        # keeps its own action list even when tasks share one controller.
+        scope = _IterStateScope((self, retry_state.iter_state))
+        token = _iter_state_context.set((scope,) + _iter_state_context.get())
+        try:
+            self._begin_iter(retry_state)
+            result = None
+            for action in retry_state.iter_state.actions:
+                result = await action(retry_state)
+            return result
+        finally:
+            # Child tasks inherit the context; drop the reference to the
+            # pipeline (and its bound controller actions) when done so a
+            # callback-spawned background task cannot retain the controller.
+            scope.value = None
+            _iter_state_context.reset(token)
 
     @override
     def __iter__(self) -> t.Generator[AttemptManager, None, None]:
         raise TypeError("AsyncRetrying object is not iterable")
 
-    def __aiter__(self) -> "AsyncRetrying":
-        if not self.enabled:
-            self._retry_state = RetryCallState(self, fn=None, args=(), kwargs={})
-            self._disabled_iter_done = False
-            return self
-
-        self.begin()
-        self._retry_state = RetryCallState(self, fn=None, args=(), kwargs={})
-        return self
-
-    async def __anext__(self) -> AttemptManager:
-        if not self.enabled:
-            if self._disabled_iter_done:
-                outcome = self._retry_state.outcome
-                if outcome is not None and outcome.failed:
-                    raise outcome.exception()  # type: ignore[misc]
-                raise StopAsyncIteration
-            self._disabled_iter_done = True
-            return AttemptManager(retry_state=self._retry_state)
-
-        while True:
-            do = await self.iter(retry_state=self._retry_state)
-            if do is None:
-                raise StopAsyncIteration
-            if isinstance(do, DoAttempt):
-                return AttemptManager(retry_state=self._retry_state)
-            if isinstance(do, DoSleep):
-                self._retry_state.prepare_for_next_attempt()
-                await self.sleep(do)  # type: ignore[misc]
-            else:
-                raise StopAsyncIteration
+    def __aiter__(self) -> "_AsyncRetryingIterator":
+        # Each `async for` gets its own iterator and RetryCallState, so one
+        # AsyncRetrying can be shared by concurrent tasks (issue #766).
+        if self.enabled:
+            self.begin()
+        return _AsyncRetryingIterator(self)
 
     @override
     def wraps(self, fn: t.Callable[P, R]) -> _RetryDecorated[P, R]:
@@ -237,6 +253,43 @@ class AsyncRetrying(BaseRetrying):
         async_wrapped.statistics = {}  # type: ignore[attr-defined]
 
         return t.cast("_RetryDecorated[P, R]", async_wrapped)
+
+
+class _AsyncRetryingIterator:
+    """Per-iteration state for ``async for attempt in AsyncRetrying(...)``."""
+
+    def __init__(self, retrying: AsyncRetrying) -> None:
+        self._retrying = retrying
+        self._retry_state = RetryCallState(retrying, fn=None, args=(), kwargs={})
+        self._disabled_iter_done = False
+
+    def __aiter__(self) -> "_AsyncRetryingIterator":
+        return self
+
+    async def __anext__(self) -> AttemptManager:
+        retrying = self._retrying
+        retry_state = self._retry_state
+
+        if not retrying.enabled:
+            if self._disabled_iter_done:
+                outcome = retry_state.outcome
+                if outcome is not None and outcome.failed:
+                    raise outcome.exception()  # type: ignore[misc]
+                raise StopAsyncIteration
+            self._disabled_iter_done = True
+            return AttemptManager(retry_state=retry_state)
+
+        while True:
+            do = await retrying.iter(retry_state=retry_state)
+            if do is None:
+                raise StopAsyncIteration
+            if isinstance(do, DoAttempt):
+                return AttemptManager(retry_state=retry_state)
+            if isinstance(do, DoSleep):
+                retry_state.prepare_for_next_attempt()
+                await retrying.sleep(do)  # type: ignore[misc]
+            else:
+                raise StopAsyncIteration
 
 
 __all__ = [

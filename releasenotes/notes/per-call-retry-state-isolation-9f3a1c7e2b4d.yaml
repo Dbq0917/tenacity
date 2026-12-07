@@ -1,0 +1,11 @@
+---
+fixes:
+  - |
+    A single ``Retrying`` or ``AsyncRetrying`` instance can now be shared by
+    concurrent calls (for example several asyncio tasks using one controller)
+    without one call overwriting another's retry plan. The per-attempt action
+    pipeline (``IterState``) now lives on each call's ``RetryCallState`` instead
+    of in thread-local storage on the controller, and the ``async for`` path
+    keeps a separate iterator and call state per loop. Overlapping calls could
+    previously make a chain return ``None`` after one attempt, run extra
+    attempts on another chain, or surface a failure on the wrong call.
